@@ -80,6 +80,43 @@ public class MainActivity extends Activity {
     a.startActivity(Intent.createChooser(i,"Abrir com"));
   }
 
+  void start(Intent i){
+    runOnUiThread(()->{
+      try{startActivity(i);}
+      catch(Exception e){js("tell('Não há aplicação para isto neste telemóvel.')");}
+    });
+  }
+
+  /** copia o APK instalado para a pasta Backup; apps em várias partes ficam num .apks */
+  File backupApp(String pkg)throws Exception{
+    PackageManager pm=getPackageManager();
+    android.content.pm.ApplicationInfo info=pm.getApplicationInfo(pkg,0);
+    String version=pm.getPackageInfo(pkg,0).versionName;
+    String name=(info.loadLabel(pm)+(version==null?"":" "+version)).replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]","_").trim();
+    File dir=new File(root,"Backup");
+    if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("sem acesso à pasta Backup");
+    String[] parts=info.splitSourceDirs;
+    boolean split=parts!=null&&parts.length>0;
+    File part=new File(dir,name+".tmp"),out=Extrair.livre(new File(dir,name+(split?".apks":".apk")));
+    try{
+      if(split){
+        try(java.util.zip.ZipOutputStream z=new java.util.zip.ZipOutputStream(new FileOutputStream(part))){
+          java.util.List<String> all=new java.util.ArrayList<>(java.util.Arrays.asList(parts));
+          all.add(0,info.sourceDir);
+          for(String p:all){z.putNextEntry(new java.util.zip.ZipEntry(new File(p).getName()));copy(new File(p),z);z.closeEntry();}
+        }
+      }else try(OutputStream o=new FileOutputStream(part)){copy(new File(info.sourceDir),o);}
+      if(!part.renameTo(out))throw new IOException("não foi possível guardar o ficheiro");
+    }finally{part.delete();}
+    return out;
+  }
+  static void copy(File f,OutputStream o)throws IOException{
+    try(InputStream in=new FileInputStream(f)){
+      byte[] b=new byte[65536];
+      for(int n;(n=in.read(b))>0;)o.write(b,0,n);
+    }
+  }
+
   public void onBackPressed(){
     web.evaluateJavascript("window.closeViewer?closeViewer():false",r->{if(!"true".equals(r))finish();});
   }
@@ -248,6 +285,26 @@ public class MainActivity extends Activity {
         js("window.onApps&&onApps("+a+")");
       }).start();
     }
+    @JavascriptInterface public void uninstall(String pkg){
+      start(new Intent(Intent.ACTION_DELETE,Uri.fromParts("package",pkg,null)));
+    }
+    @JavascriptInterface public void backup(String pkg){
+      unzip.execute(()->{
+        String msg;
+        try{
+          if(!perm())throw new IOException("permita primeiro o acesso aos ficheiros");
+          msg="Guardado em Backup: "+backupApp(pkg).getName();
+          scan();
+        }catch(Exception e){msg="Não foi possível fazer o backup: "+e.getMessage();}
+        js("tell("+JSONObject.quote(msg)+")");
+      });
+    }
+    /** abre o instalador do próprio Android */
+    @JavascriptInterface public void install(String p){
+      Uri u=new Uri.Builder().scheme("content").authority("com.ficheiros.app.files").path(p).build();
+      Intent i=new Intent(Intent.ACTION_VIEW).setDataAndType(u,"application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      start(Intent.createChooser(i,"Instalar com"));
+    }
     @JavascriptInterface public boolean openApp(String pkg){
       Intent i=getPackageManager().getLaunchIntentForPackage(pkg);
       if(i==null)return false;
@@ -339,7 +396,7 @@ public class MainActivity extends Activity {
     @JavascriptInterface public void open(String p){
       Uri u=new Uri.Builder().scheme("content").authority("com.ficheiros.app.files").path(p).build();
       Intent i=new Intent(Intent.ACTION_VIEW).setDataAndType(u,Files.mime(p)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-      runOnUiThread(()->startActivity(Intent.createChooser(i,"Abrir com")));
+      start(Intent.createChooser(i,"Abrir com"));
     }
   }
 }

@@ -9,6 +9,9 @@ class Rede {
   static final int PORT=6253;
   static final String ASK="FICHEIROS?",ANSWER="FICHEIROS!";
 
+  /** identifica este telemóvel, para nunca se encontrar a si próprio */
+  static String id=java.util.UUID.randomUUID().toString();
+
   static void send(DatagramSocket s,String text,SocketAddress to)throws IOException{
     byte[] b=text.getBytes(UTF_8);s.send(new DatagramPacket(b,b.length,to));
   }
@@ -25,7 +28,7 @@ class Rede {
         byte[] b=new byte[512];
         while(!s.isClosed())try{
           DatagramPacket p=new DatagramPacket(b,b.length);s.receive(p);
-          if(text(p).equals(ASK))send(s,ANSWER+"\t"+ftpPort+"\t"+name,p.getSocketAddress());
+          if(text(p).equals(ASK))send(s,ANSWER+"\t"+ftpPort+"\t"+name+"\t"+id,p.getSocketAddress());
         }catch(IOException ignored){}
       }).start();
     }
@@ -51,8 +54,8 @@ class Rede {
           }
           try{
             DatagramPacket p=new DatagramPacket(b,b.length);s.receive(p);
-            String[] x=text(p).split("\t",3);
-            if(x.length==3&&x[0].equals(ANSWER)){
+            String[] x=text(p).split("\t",4);
+            if(x.length==4&&x[0].equals(ANSWER)&&!x[3].equals(id)){
               String host=p.getAddress().getHostAddress();
               peers.put(host,new String[]{x[2],host,x[1]});seen.put(host,System.currentTimeMillis());
             }

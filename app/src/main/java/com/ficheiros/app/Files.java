@@ -17,10 +17,17 @@ public class Files extends ContentProvider {
   public ParcelFileDescriptor openFile(Uri u,String mode)throws FileNotFoundException{
     return ParcelFileDescriptor.open(new File(u.getPath()),ParcelFileDescriptor.MODE_READ_ONLY);
   }
+  /* algumas aplicações pedem outras colunas: responder a todas as que pedirem */
   public Cursor query(Uri u,String[] p,String s,String[] a,String o){
     File f=new File(u.getPath());
-    MatrixCursor c=new MatrixCursor(new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE});
-    c.addRow(new Object[]{f.getName(),f.length()});
+    String[] cols=p!=null?p:new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE};
+    Object[] row=new Object[cols.length];
+    for(int i=0;i<cols.length;i++)
+      row[i]=OpenableColumns.DISPLAY_NAME.equals(cols[i])?f.getName():
+        OpenableColumns.SIZE.equals(cols[i])?(Object)f.length():
+        "mime_type".equals(cols[i])?mime(f.getName()):null;
+    MatrixCursor c=new MatrixCursor(cols);
+    c.addRow(row);
     return c;
   }
   public Uri insert(Uri u,ContentValues v){return null;}
