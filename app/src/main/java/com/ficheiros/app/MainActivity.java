@@ -51,6 +51,9 @@ public class MainActivity extends Activity {
         return new WebResourceResponse("image/jpeg",null,new ByteArrayInputStream(data));
       }
     });
+    android.content.IntentFilter pkgs=new android.content.IntentFilter(PKG_ACTION);
+    if(Build.VERSION.SDK_INT>=33)registerReceiver(pkgResult,pkgs,0x4);/* não exportado */
+    else registerReceiver(pkgResult,pkgs);
     setContentView(web);
     web.loadUrl("file:///android_asset/index.html");
     if(b==null&&!new Bridge().perm())new Bridge().ask();
@@ -190,7 +193,7 @@ public class MainActivity extends Activity {
     }catch(Exception e){try{o.put("err",String.valueOf(e.getMessage()));}catch(JSONException ignored){}}
     js("onRemote("+o+")");
   }
-  protected void onDestroy(){stopSearch();stopServer();if(client!=null)client.close();super.onDestroy();}
+  protected void onDestroy(){unregisterReceiver(pkgResult);stopSearch();stopServer();if(client!=null)client.close();super.onDestroy();}
 
   /** sem isto alguns telemóveis ignoram os pedidos de procura */
   synchronized void multicast(){
@@ -209,7 +212,262 @@ public class MainActivity extends Activity {
     if(server!=null){server.stop();server=null;}
   }
 
+  final java.util.concurrent.ExecutorService appsWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
+  final java.util.concurrent.atomic.AtomicBoolean appsQueued=new java.util.concurrent.atomic.AtomicBoolean();
+  /* ler o nome de cada app é lento: guarda-se até a app ser atualizada */
+  final java.util.Map<String,String> labels=new java.util.concurrent.ConcurrentHashMap<>();
+  String label(PackageManager pm,android.content.pm.ApplicationInfo i){
+    String n=labels.get(i.sourceDir);
+    if(n==null){n=String.valueOf(i.loadLabel(pm));labels.put(i.sourceDir,n);}
+    return n;
+  }
+
+  /** capacidade de fábrica (128, 256 GB...), e não só a partição dos dados */
+  long capacity(long data){
+    long total=data;
+    if(Build.VERSION.SDK_INT>=26)try{
+      android.app.usage.StorageStatsManager m=(android.app.usage.StorageStatsManager)getSystemService(STORAGE_STATS_SERVICE);
+      total=Math.max(data,m.getTotalBytes(android.os.storage.StorageManager.UUID_DEFAULT));
+    }catch(Exception ignored){}
+    for(long gb=8;gb<=4096;gb*=2)if(total<=gb*1000000000L)return gb*1000000000L;
+    return total;
+  }
+
+  boolean wipe(File f,java.util.List<String> gone){
+    if(!inside(f))return false;
+    File[] all=f.listFiles();
+    boolean ok=true;
+    if(all!=null)for(File x:all)ok&=wipe(x,gone);
+    boolean file=f.isFile();
+    if(!f.delete()&&f.exists())return false;
+    if(file)gone.add(f.getAbsolutePath());
+    return ok;
+  }
+
+  final java.util.ArrayDeque<String> toRemove=new java.util.ArrayDeque<>();
+  static final String PKG_ACTION="com.ficheiros.app.PKG";
+  int piCode;
+
+  /* resposta do Android ao instalar ou apagar uma app */
+  final android.content.BroadcastReceiver pkgResult=new android.content.BroadcastReceiver(){
+    public void onReceive(android.content.Context c,Intent i){
+      int status=i.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,android.content.pm.PackageInstaller.STATUS_FAILURE);
+      boolean removing=i.getBooleanExtra("removing",false);
+      if(status==android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION){
+        Intent ask=(Intent)i.getParcelableExtra(Intent.EXTRA_INTENT);
+        js("tell('Confirme no ecrã do Android.')");
+        if(ask!=null)start(ask);
+        return;
+      }
+      if(status==android.content.pm.PackageInstaller.STATUS_SUCCESS){
+        js("tell("+JSONObject.quote(removing?"App apagada.":"App instalada.")+")");
+        js("window.onResumeApp&&onResumeApp()");
+        if(removing)uninstallNext();
+        return;
+      }
+      toRemove.clear();
+      if(status==android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED){js("tell('Cancelado.')");return;}
+      String why=i.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+      js("tell("+JSONObject.quote((removing?"Não foi possível apagar: ":"Não foi possível instalar: ")+why)+")");
+      String pkg=i.getStringExtra("pkg");
+      if(removing&&pkg!=null)start(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.fromParts("package",pkg,null)));
+    }
+  };
+  android.content.IntentSender sender(boolean removing,String pkg){
+    Intent i=new Intent(PKG_ACTION).setPackage(getPackageName()).putExtra("removing",removing).putExtra("pkg",pkg);
+    int flags=android.app.PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=31?0x02000000:0);
+    return android.app.PendingIntent.getBroadcast(this,++piCode,i,flags).getIntentSender();
+  }
+  void uninstallNext(){
+    String pkg=toRemove.poll();
+    if(pkg==null)return;
+    try{getPackageManager().getPackageInstaller().uninstall(pkg,sender(true,pkg));}
+    catch(Exception e){toRemove.clear();js("tell("+JSONObject.quote("Não foi possível apagar: "+e.getMessage())+")");}
+  }
+  /** instala um .apk, ou um .apks com várias partes (os backups) */
+  void installFile(File f){
+    android.content.pm.PackageInstaller pi=getPackageManager().getPackageInstaller();
+    int id=-1;
+    try{
+      id=pi.createSession(new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+      try(android.content.pm.PackageInstaller.Session s=pi.openSession(id)){
+        if(f.getName().toLowerCase().endsWith(".apks")){
+          try(java.util.zip.ZipFile z=new java.util.zip.ZipFile(f)){
+            int n=0;
+            for(java.util.zip.ZipEntry e:java.util.Collections.list(z.entries()))
+              if(e.getName().endsWith(".apk"))try(InputStream in=z.getInputStream(e)){feed(s,(n++)+".apk",in,e.getSize());}
+            if(n==0)throw new IOException("não há APK dentro do ficheiro");
+          }
+        }else try(InputStream in=new FileInputStream(f)){feed(s,"base.apk",in,f.length());}
+        s.commit(sender(false,null));
+      }
+    }catch(Exception e){
+      if(id>=0)try{pi.abandonSession(id);}catch(Exception ignored){}
+      js("tell("+JSONObject.quote("Não foi possível instalar: "+e.getMessage())+")");
+    }
+  }
+  static void feed(android.content.pm.PackageInstaller.Session s,String name,InputStream in,long size)throws IOException{
+    try(OutputStream o=s.openWrite(name,0,size)){
+      byte[] b=new byte[65536];
+      for(int n;(n=in.read(b))>0;)o.write(b,0,n);
+      s.fsync(o);
+    }
+  }
+
+  static void collect(File f,java.util.List<String> out){
+    File[] all=f.listFiles();
+    if(all!=null)for(File x:all)collect(x,out);else if(f.isFile())out.add(f.getAbsolutePath());
+  }
+  void rescan(java.util.List<String> paths){
+    if(!paths.isEmpty())android.media.MediaScannerConnection.scanFile(getApplicationContext(),paths.toArray(new String[0]),null,null);
+  }
+  void changed(String msg,JSONArray gone){js("onChanged("+JSONObject.quote(msg)+","+gone+")");}
+
+  static void copyTree(File from,File to,java.util.List<String> made)throws IOException{
+    if(from.isDirectory()){
+      if(!to.isDirectory()&&!to.mkdirs())throw new IOException("sem espaço ou sem acesso");
+      File[] all=from.listFiles();
+      if(all==null)throw new IOException("sem acesso");
+      for(File x:all)copyTree(x,new File(to,x.getName()),made);
+    }else{
+      try(OutputStream o=new FileOutputStream(to)){copy(from,o);}
+      catch(IOException e){to.delete();throw e;}
+      made.add(to.getAbsolutePath());
+    }
+  }
+  static void zipTree(java.util.zip.ZipOutputStream z,File f,String name,File skip)throws IOException{
+    if(f.equals(skip))return;
+    if(f.isDirectory()){
+      File[] all=f.listFiles();
+      if(all==null)throw new IOException("sem acesso");
+      if(all.length==0){z.putNextEntry(new java.util.zip.ZipEntry(name+"/"));z.closeEntry();}
+      for(File x:all)zipTree(z,x,name+"/"+x.getName(),skip);
+    }else{z.putNextEntry(new java.util.zip.ZipEntry(name));copy(f,z);z.closeEntry();}
+  }
+  static void measure(File f,long[] t){
+    File[] all=f.listFiles();
+    if(all==null){t[0]+=f.length();return;}
+    for(File x:all){if(x.isDirectory())t[2]++;else t[1]++;measure(x,t);}
+  }
+  static String hash(File f)throws Exception{
+    java.security.MessageDigest d=java.security.MessageDigest.getInstance("SHA-256");
+    try(InputStream in=new FileInputStream(f)){
+      byte[] b=new byte[65536];
+      for(int n;(n=in.read(b))>0;)d.update(b,0,n);
+    }
+    return new java.math.BigInteger(1,d.digest()).toString(16);
+  }
+  void bySize(File d,java.util.Map<Long,java.util.List<File>> out){
+    File[] all=d.listFiles();
+    if(all==null)return;
+    for(File f:all){
+      if(!hidden&&f.getName().startsWith("."))continue;
+      if(f.isDirectory()){if(!f.equals(new File(root,"Android")))bySize(f,out);}
+      else if(f.length()>4096)out.computeIfAbsent(f.length(),k->new java.util.ArrayList<>()).add(f);
+    }
+  }
+
   class Bridge{
+    @JavascriptInterface public void copyMany(String json,String target){
+      unzip.execute(()->{
+        File dir=target.isEmpty()?root:new File(target);
+        java.util.List<String> made=new java.util.ArrayList<>();
+        int failed=0;
+        try{
+          JSONArray a=new JSONArray(json);
+          for(int i=0;i<a.length();i++){
+            File f=new File(a.getString(i));
+            String d=dir.getAbsolutePath()+"/";
+            if(!inside(f)||!(dir.equals(root)||inside(dir))||d.startsWith(f.getAbsolutePath()+"/")){failed++;continue;}
+            try{copyTree(f,Extrair.livre(new File(dir,f.getName())),made);}catch(IOException e){failed++;}
+          }
+        }catch(JSONException e){failed++;}
+        rescan(made);
+        changed(failed>0?"Não foi possível copiar "+failed+".":"Copiado.",new JSONArray());
+      });
+    }
+    @JavascriptInterface public void zipMany(String json){
+      unzip.execute(()->{
+        File part=null;
+        try{
+          JSONArray a=new JSONArray(json);
+          File first=new File(a.getString(0)),dir=first.getParentFile();
+          if(!inside(first))throw new IOException("fora do armazenamento");
+          File out=Extrair.livre(new File(dir,(a.length()==1?first.getName():"Arquivo")+".zip"));
+          part=new File(dir,out.getName()+".tmp");
+          try(java.util.zip.ZipOutputStream z=new java.util.zip.ZipOutputStream(new FileOutputStream(part))){
+            for(int i=0;i<a.length();i++){
+              File f=new File(a.getString(i));
+              if(inside(f))zipTree(z,f,f.getName(),part);
+            }
+          }
+          if(!part.renameTo(out))throw new IOException("não foi possível guardar");
+          rescan(java.util.Collections.singletonList(out.getAbsolutePath()));
+          changed("Criado "+out.getName(),new JSONArray());
+        }catch(Exception e){
+          if(part!=null)part.delete();
+          changed("Não foi possível comprimir: "+e.getMessage(),new JSONArray());
+        }
+      });
+    }
+    @JavascriptInterface public void details(String path){
+      new Thread(()->{
+        File f=new File(path);
+        long[] t=new long[3];
+        measure(f,t);
+        JSONObject o=info(f);
+        try{o.put("s",t[0]).put("files",t[1]).put("dirs",t[2]);}catch(JSONException ignored){}
+        js("onDetails("+o+")");
+      }).start();
+    }
+    /** grupos de ficheiros com o mesmo conteúdo, o mais antigo primeiro */
+    @JavascriptInterface public void duplicates(){
+      new Thread(()->{
+        java.util.Map<Long,java.util.List<File>> sizes=new java.util.TreeMap<>(java.util.Collections.reverseOrder());
+        bySize(root,sizes);
+        JSONArray groups=new JSONArray();
+        for(java.util.List<File> same:sizes.values()){
+          if(same.size()<2)continue;
+          java.util.Map<String,java.util.List<File>> byHash=new java.util.HashMap<>();
+          for(File f:same)try{byHash.computeIfAbsent(hash(f),k->new java.util.ArrayList<>()).add(f);}catch(Exception ignored){}
+          for(java.util.List<File> g:byHash.values()){
+            if(g.size()<2)continue;
+            g.sort((x,y)->Long.compare(x.lastModified(),y.lastModified()));
+            JSONArray a=new JSONArray();
+            for(File f:g)a.put(info(f));
+            groups.put(a);
+          }
+          if(groups.length()>=200)break;
+        }
+        js("onDups("+groups+")");
+      }).start();
+    }
+    @JavascriptInterface public void readText(String path){
+      new Thread(()->{
+        JSONObject r=new JSONObject();
+        try{
+          r.put("p",path);
+          File f=new File(path);
+          try{
+            if(f.length()>1000000)throw new IOException("ficheiro grande");
+            ByteArrayOutputStream o=new ByteArrayOutputStream();
+            copy(f,o);
+            r.put("text",java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(o.toByteArray())).toString());
+          }catch(IOException e){r.put("err","Não dá para editar este ficheiro aqui.");}
+        }catch(JSONException ignored){}
+        js("onText("+r+")");
+      }).start();
+    }
+    /** grava primeiro numa cópia, para não estragar o original se falhar */
+    @JavascriptInterface public boolean saveText(String path,String text){
+      File f=new File(path),part=new File(path+".tmp");
+      if(!inside(f)||part.exists())return false;
+      try(OutputStream o=new FileOutputStream(part)){o.write(text.getBytes("UTF-8"));}
+      catch(IOException e){part.delete();return false;}
+      if(part.renameTo(f))return true;
+      part.delete();
+      return false;
+    }
     @JavascriptInterface public String ftpStart(boolean random,boolean showHidden,String name){
       String host=ip();
       if(host==null||!perm())return "null";
@@ -274,19 +532,140 @@ public class MainActivity extends Activity {
       });
     }
     @JavascriptInterface public void apps(){
-      new Thread(()->{
+      /* no máximo um pedido em espera */
+      if(!appsQueued.compareAndSet(false,true))return;
+      appsWorker.execute(()->{
+        appsQueued.set(false);
         JSONArray a=new JSONArray();
         PackageManager pm=getPackageManager();
+        android.app.usage.StorageStatsManager stats=Build.VERSION.SDK_INT>=26&&usage()?(android.app.usage.StorageStatsManager)getSystemService(STORAGE_STATS_SERVICE):null;
         for(android.content.pm.ApplicationInfo i:pm.getInstalledApplications(0))
           try{
-            a.put(new JSONObject().put("n",String.valueOf(i.loadLabel(pm))).put("pkg",i.packageName)
-              .put("sys",(i.flags&android.content.pm.ApplicationInfo.FLAG_SYSTEM)!=0).put("s",new File(i.sourceDir).length()));
+            JSONObject o=new JSONObject().put("n",label(pm,i)).put("pkg",i.packageName)
+              .put("sys",(i.flags&android.content.pm.ApplicationInfo.FLAG_SYSTEM)!=0).put("s",new File(i.sourceDir).length());
+            /* "u": app + dados + cache, só com o acesso à utilização */
+            if(stats!=null)try{
+              android.app.usage.StorageStats x=stats.queryStatsForPackage(i.storageUuid,i.packageName,android.os.Process.myUserHandle());
+              o.put("u",x.getAppBytes()+x.getDataBytes());
+            }catch(Exception ignored){}
+            a.put(o);
           }catch(JSONException ignored){}
         js("window.onApps&&onApps("+a+")");
-      }).start();
+      });
+    }
+    /** apaga de vez, pastas incluídas */
+    @JavascriptInterface public void delMany(String json){
+      unzip.execute(()->{
+        JSONArray done=new JSONArray();
+        int failed=0;
+        java.util.List<String> gone=new java.util.ArrayList<>();
+        try{
+          JSONArray a=new JSONArray(json);
+          for(int i=0;i<a.length();i++){
+            String p=a.getString(i);
+            if(wipe(new File(p),gone))done.put(p);else failed++;
+          }
+        }catch(JSONException e){failed++;}
+        /* tira-os também da galeria e de outras apps */
+        if(!gone.isEmpty())android.media.MediaScannerConnection.scanFile(getApplicationContext(),gone.toArray(new String[0]),null,null);
+        js("onDeleted("+done+","+failed+")");
+      });
+    }
+    /** o Android confirma cada desinstalação: uma de cada vez */
+    @JavascriptInterface public void uninstallMany(String json){
+      runOnUiThread(()->{
+        toRemove.clear();
+        try{
+          JSONArray a=new JSONArray(json);
+          for(int i=0;i<a.length();i++)toRemove.add(a.getString(i));
+        }catch(JSONException ignored){}
+        uninstallNext();
+      });
+    }
+    @JavascriptInterface public void rename(String path,String name){
+      unzip.execute(()->{
+        File f=new File(path),to=new File(f.getParentFile(),name);
+        if(!inside(f)||name.isEmpty()||name.contains("/")||name.equals(".")||name.equals("..")){changed("Nome inválido.",new JSONArray());return;}
+        if(to.exists()&&!name.equalsIgnoreCase(f.getName())){changed("Já existe um ficheiro com esse nome.",new JSONArray());return;}
+        java.util.List<String> touched=new java.util.ArrayList<>();
+        collect(f,touched);
+        if(!f.renameTo(to)){changed("Não foi possível alterar o nome.",new JSONArray());return;}
+        collect(to,touched);
+        rescan(touched);
+        changed("Nome alterado.",new JSONArray().put(path));
+      });
+    }
+    @JavascriptInterface public void move(String json,String target){
+      unzip.execute(()->{
+        File dir=target.isEmpty()?root:new File(target);
+        JSONArray gone=new JSONArray();
+        java.util.List<String> touched=new java.util.ArrayList<>();
+        int failed=0;
+        try{
+          JSONArray a=new JSONArray(json);
+          for(int i=0;i<a.length();i++){
+            File f=new File(a.getString(i));
+            if(dir.equals(f.getParentFile()))continue;
+            String d=dir.getAbsolutePath()+"/";
+            if(!inside(f)||!(dir.equals(root)||inside(dir))||d.startsWith(f.getAbsolutePath()+"/")){failed++;continue;}
+            File to=Extrair.livre(new File(dir,f.getName()));
+            collect(f,touched);
+            if(f.renameTo(to)){collect(to,touched);gone.put(f.getAbsolutePath());}else failed++;
+          }
+        }catch(Exception e){failed++;}
+        rescan(touched);
+        changed(failed>0?"Não foi possível mover "+failed+".":"Movido.",gone);
+      });
+    }
+    /** cria a pasta do álbum e devolve o caminho ("" se falhar) */
+    @JavascriptInterface public String album(boolean video,String name){
+      File d=new File(new File(root,video?"Movies":"Pictures"),name);
+      if(!inside(d)||(!d.isDirectory()&&!d.mkdirs()))return "";
+      return d.getAbsolutePath();
+    }
+    @JavascriptInterface public void zipList(String path){
+      unzip.execute(()->{
+        JSONObject r=new JSONObject();
+        try{
+          r.put("path",path);
+          try(java.util.zip.ZipFile z=new java.util.zip.ZipFile(path)){
+            JSONArray a=new JSONArray();
+            java.util.Enumeration<? extends java.util.zip.ZipEntry> all=z.entries();
+            while(all.hasMoreElements()&&a.length()<20000){
+              java.util.zip.ZipEntry e=all.nextElement();
+              a.put(new JSONObject().put("n",e.getName()).put("s",Math.max(0,e.getSize())));
+            }
+            r.put("items",a);
+          }catch(Exception e){r.put("err",String.valueOf(e.getMessage()));}
+        }catch(JSONException ignored){}
+        js("onZip("+r+")");
+      });
+    }
+    /** tira um ficheiro do zip para a cache e abre-o */
+    @JavascriptInterface public void zipOpen(String path,String entry){
+      unzip.execute(()->{
+        try(java.util.zip.ZipFile z=new java.util.zip.ZipFile(path)){
+          File dir=new File(getCacheDir(),"zip");
+          dir.mkdirs();
+          File out=new File(dir,new File(entry).getName());
+          try(InputStream in=z.getInputStream(z.getEntry(entry));OutputStream o=new FileOutputStream(out)){
+            byte[] b=new byte[65536];
+            for(int n;(n=in.read(b))>0;)o.write(b,0,n);
+          }
+          runOnUiThread(()->openWith(MainActivity.this,out.getAbsolutePath()));
+        }catch(Exception e){js("tell('Não foi possível abrir. Extraia primeiro.')");}
+      });
+    }
+    @JavascriptInterface public boolean usage(){
+      if(Build.VERSION.SDK_INT<26)return false;
+      android.app.AppOpsManager m=(android.app.AppOpsManager)getSystemService(APP_OPS_SERVICE);
+      return m.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,android.os.Process.myUid(),getPackageName())==android.app.AppOpsManager.MODE_ALLOWED;
+    }
+    @JavascriptInterface public void askUsage(){
+      start(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
     }
     @JavascriptInterface public void uninstall(String pkg){
-      start(new Intent(Intent.ACTION_DELETE,Uri.fromParts("package",pkg,null)));
+      runOnUiThread(()->{toRemove.clear();toRemove.add(pkg);uninstallNext();});
     }
     @JavascriptInterface public void backup(String pkg){
       unzip.execute(()->{
@@ -299,11 +678,14 @@ public class MainActivity extends Activity {
         js("tell("+JSONObject.quote(msg)+")");
       });
     }
-    /** abre o instalador do próprio Android */
     @JavascriptInterface public void install(String p){
-      Uri u=new Uri.Builder().scheme("content").authority("com.ficheiros.app.files").path(p).build();
-      Intent i=new Intent(Intent.ACTION_VIEW).setDataAndType(u,"application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-      start(Intent.createChooser(i,"Instalar com"));
+      if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
+        start(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName())));
+        js("tell('Permita instalar apps e toque outra vez no ficheiro.')");
+        return;
+      }
+      js("tell('A preparar a instalação…',true)");
+      unzip.execute(()->installFile(new File(p)));
     }
     @JavascriptInterface public boolean openApp(String pkg){
       Intent i=getPackageManager().getLaunchIntentForPackage(pkg);
@@ -374,7 +756,8 @@ public class MainActivity extends Activity {
     }
     @JavascriptInterface public String storage(){
       StatFs s=new StatFs(root.getPath());
-      return "["+(s.getTotalBytes()-s.getAvailableBytes())+","+s.getTotalBytes()+"]";
+      long total=capacity(s.getTotalBytes());
+      return "["+(total-s.getAvailableBytes())+","+total+"]";
     }
     @JavascriptInterface public boolean mkdir(String p,String n){
       File f=new File(p.isEmpty()?root:new File(p),n);
