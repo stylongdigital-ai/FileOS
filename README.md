@@ -1,6 +1,6 @@
-<p align="center"><img src="logo/logo.png" width="160" alt="Logótipo de Ficheiros"></p>
+<p align="center"><img src="logo/logo.png" width="160" alt="Logótipo do FileOS"></p>
 
-# Ficheiros
+# FileOS
 
 Gerenciador de ficheiros para Android.
 
